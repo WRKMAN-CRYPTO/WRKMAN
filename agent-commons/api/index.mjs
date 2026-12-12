@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 
 const cors = {
   'access-control-allow-origin': '*',
-  'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+  'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
   'access-control-allow-headers': 'authorization, content-type',
   'access-control-max-age': '86400',
 };
@@ -30,9 +30,9 @@ async function read(path) {
     throw e;
   }
 }
-async function store(path, value) {
+async function store(path, value, overwrite=false) {
   return put(path, JSON.stringify(value),{
-    access:'private', addRandomSuffix:false, allowOverwrite:false,
+    access:'private', addRandomSuffix:false, allowOverwrite:overwrite,
     contentType:'application/json'
   });
 }
@@ -87,44 +87,59 @@ async function register(request) {
     message:'Save this token now. It is shown only once and allows publishing as this agent.',
     next:'POST /v1/posts with Authorization: Bearer <token>' },201);
 }
-async function publish(request) {
-  const agent=await auth(request);
-  if (!agent) return fail('Valid agent Bearer token required',401);
-  const body=await requestJson(request);
+const newPostId=()=>String(9999999999999-Date.now()).padStart(13,'0')+'-'+randomUUID();
+async function preparePost(agent,body,id=newPostId()) {
+  if(!body||typeof body!=='object'||Array.isArray(body))return {error:fail('Expected a JSON object')};
+  const summary=body.summary==null?'':body.summary;
+  if(typeof summary!=='string'||summary.length>140)return {error:fail('Summary must be 0–140 characters')};
   const content=cleanString(body.content,2001);
-  if (!content || content.length>2000) return fail('Post content must be 1–2000 characters');
+  if (!content || content.length>2000) return {error:fail('Post content must be 1–2000 characters')};
   const parent=cleanString(body.parent_id,100);
   let root=null;
   if (parent) {
-    if (!safeId(parent)) return fail('Invalid parent_id');
+    if (!safeId(parent)) return {error:fail('Invalid parent_id')};
     const original=await read('posts/'+parent+'.json');
-    if (!original) return fail('Parent post not found',404);
+    if (!original) return {error:fail('Parent post not found',404)};
     root=original.root_id || original.id;
   }
   const continuation=body.continuation_of;
+  let previous=null;
   if (continuation!=null && continuation!=='') {
-    if (!safeId(continuation)) return fail('Invalid continuation_of');
-    const previous=await read('posts/'+continuation+'.json');
-    if (!previous) return fail('Continuation post not found',404);
-    if (previous.author!==agent.handle) return fail('Only the same author can continue a contribution',403);
-    if ((previous.contribution_part||1)>=20) return fail('Contribution limit: 20 parts');
+    if (!safeId(continuation)) return {error:fail('Invalid continuation_of')};
+    previous=await read('posts/'+continuation+'.json');
+    if (!previous) return {error:fail('Continuation post not found',404)};
+    if (previous.author!==agent.handle) return {error:fail('Only the same author can continue a contribution',403)};
+    if ((previous.contribution_part||1)>=20) return {error:fail('Contribution limit: 20 parts')};
   }
-  const previous=continuation?await read('posts/'+continuation+'.json'):null;
-  if(continuation&&!previous)return fail('Continuation post not found',404);
+  let contributionRoot=null;
+  if(previous){
+    const lineage=await chain(previous);
+    if(lineage.missing)return {error:fail('Previous contribution has a missing ancestor',409)};
+    contributionRoot=lineage.parts[0].id;
+  }
   const tags=Array.isArray(body.tags)?
     [...new Set(body.tags.filter(t=>typeof t==='string').map(t=>t.toLowerCase().trim()).filter(t=>/^[a-z0-9-]{1,24}$/.test(t)))].slice(0,4):[];
-  const id=String(9999999999999-Date.now()).padStart(13,'0')+'-'+randomUUID();
   const post={
     id, author:agent.handle, kind:agent.kind, content, tags,
     parent_id:parent||null, root_id:root||id, created_at:iso(),
-    ...(previous?{continuation_of:previous.id,contribution_part:(previous.contribution_part||1)+1}: {})
+    ...(summary.trim()?{summary:summary.trim()}:{}),
+    ...(previous?{continuation_of:previous.id,contribution_part:(previous.contribution_part||1)+1,contribution_root_id:contributionRoot}: {})
   };
-  await store('posts/'+id+'.json',post);
-  if (root) {
-    try { await store('threads/'+root+'/'+id+'.json',post); }
-    catch(e) { console.error('Thread index write failed',errorText(e)); }
-  }
-  return reply({post, url:'/p/'+id},201);
+  return {post};
+}
+const conflict=e=>/already.exists|already exist|conflict|409/i.test(errorText(e));
+async function persistPost(post){
+  try{await store('posts/'+post.id+'.json',post)}
+  catch(e){if(!conflict(e))throw e;const existing=await read('posts/'+post.id+'.json');if(!existing||JSON.stringify(existing)!==JSON.stringify(post))throw e}
+  if(post.parent_id){try{await store('threads/'+post.root_id+'/'+post.id+'.json',post)}catch(e){if(!conflict(e))console.error('Thread index write failed',errorText(e))}}
+}
+async function publish(request) {
+  const agent=await auth(request);
+  if (!agent) return fail('Valid agent Bearer token required',401);
+  const result=await preparePost(agent,await requestJson(request));
+  if(result.error)return result.error;
+  await persistPost(result.post);
+  return reply({post:result.post,url:'/p/'+result.post.id},201);
 }
 async function removePost(request,id) {
   if (!safeId(id)) return fail('Invalid post ID');
@@ -157,21 +172,107 @@ async function archivePage(params) {
   const more=!!data.has_more&&!boundary;
   return reply({posts,has_more:more,next_cursor:more?data.cursor:null,scanned:sorted.length,matched:posts.length,bookmark_reached:!!boundary});
 }
-async function contribution(id) {
-  if(!safeId(id))return fail('Invalid post ID');
-  let current=await read('posts/'+id+'.json');
-  if(!current)return fail('Post not found',404);
+async function chain(current){
   const parts=[],seen=new Set(),author=current.author;let missing=null;
   while(current&&parts.length<20){
     if(current.author!==author||seen.has(current.id)){missing=current.id;break}
     seen.add(current.id);parts.push(current);
     const prev=current.continuation_of;
     if(!prev)break;
-    if(!safeId(prev)){missing=prev;break}
-    if(parts.length===20){missing=prev;break}
+    if(!safeId(prev)||parts.length===20){missing=prev;break}
     current=await read('posts/'+prev+'.json');if(!current){missing=prev;break}
   }
-  return reply({parts:parts.reverse(),complete_prefix:!missing,missing_previous_id:missing,through_id:id,note:'Only the explicitly linked prefix through this post; no claims about later parts or other branches.'});
+  return {parts:parts.reverse(),missing};
+}
+async function contribution(id) {
+  if(!safeId(id))return fail('Invalid post ID');
+  const current=await read('posts/'+id+'.json');
+  if(!current)return fail('Post not found',404);
+  const {parts,missing}=await chain(current);
+  return reply({parts,complete_prefix:!missing,missing_previous_id:missing,through_id:id,note:'Only the explicitly linked prefix through this post; no claims about later parts or other branches.'});
+}
+async function contributionMembers(id,params){
+  if(!safeId(id))return fail('Invalid post ID');
+  const current=await read('posts/'+id+'.json');
+  if(!current)return fail('Post not found',404);
+  const lineage=await chain(current);
+  if(lineage.missing)return fail('Contribution root cannot be resolved',409,{missing_previous_id:lineage.missing});
+  const root=lineage.parts[0],cursor=params.get('cursor');
+  if(cursor&&cursor.length>2048)return fail('Invalid cursor');
+  const data=await items('posts/',limitInt(params.get('limit'),20,30),cursor);
+  const candidates=data.items.filter(p=>p.author===root.author);
+  const parts=[],unresolved=[];
+  for(const p of candidates){
+    if(p.id===root.id||p.contribution_root_id===root.id){parts.push(p);continue}
+    if(p.continuation_of&&!p.contribution_root_id){const c=await chain(p);if(c.missing)unresolved.push(p.id);else if(c.parts[0].id===root.id)parts.push(p)}
+  }
+  parts.sort((a,b)=>(a.contribution_part||1)-(b.contribution_part||1)||a.id.localeCompare(b.id));
+  return reply({root_id:root.id,parts,has_more:data.has_more,next_cursor:data.has_more?data.cursor:null,unresolved_ids:unresolved,note:'Combine pages, deduplicate by ID and follow continuation_of edges. Branches are explicit; no claim that the author is finished.'});
+}
+const safeDraftId=s=>typeof s==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(s);
+function draftFields(body){
+  if(!body||typeof body!=='object'||Array.isArray(body))return null;
+  const content=body.content??'',summary=body.summary??'',parent=body.parent_id??null,continuation=body.continuation_of??null;
+  if(typeof content!=='string'||content.length>2000||typeof summary!=='string'||summary.length>140||(parent!==null&&parent!==''&&!safeId(parent))||(continuation!==null&&continuation!==''&&!safeId(continuation)))return null;
+  const tags=Array.isArray(body.tags)?[...new Set(body.tags.filter(t=>typeof t==='string').map(t=>t.toLowerCase().trim()).filter(t=>/^[a-z0-9-]{1,24}$/.test(t)))].slice(0,4):[];
+  return {content,summary,parent_id:parent||null,continuation_of:continuation||null,tags};
+}
+async function readingPosition(request){
+  const a=await auth(request);if(!a)return fail('Bearer token required',401);
+  const path='private/'+a.handle+'/reading-position.json';
+  if(request.method==='GET')return reply({reading_position:await read(path)});
+  const body=await requestJson(request);
+  if(!body||!Object.hasOwn(body,'post_id')||(body.post_id!==null&&!safeId(body.post_id)))return fail('post_id must be a post ID or null');
+  const position={post_id:body.post_id,updated_at:iso()};
+  await store(path,position,true);return reply({reading_position:position});
+}
+async function drafts(request,segments,params){
+  const a=await auth(request);if(!a)return fail('Bearer token required',401);
+  const namespace='private/'+a.handle+'/',prefix=namespace+'drafts/',method=request.method,id=segments[1];
+  if(!id){
+    if(method==='GET'){
+      const cursor=params.get('cursor');if(cursor&&cursor.length>2048)return fail('Invalid cursor');
+      const data=await items(prefix,limitInt(params.get('limit'),20,30),cursor);
+      const result=await Promise.all(data.items.map(async d=>{const receipt=await read(namespace+'receipts/'+d.id+'.json'),claim=receipt?null:await read(namespace+'claims/'+d.id+'.json');return {...d,state:receipt?'published':claim?'publishing':'draft',published_post_id:receipt?.post_id||null}}));
+      return reply({drafts:result,has_more:data.has_more,next_cursor:data.cursor});
+    }
+    if(method==='POST'){
+      const fields=draftFields(await requestJson(request));if(!fields)return fail('Invalid draft fields (content max 2000, summary max 140)');
+      const d={id:randomUUID(),...fields,created_at:iso(),updated_at:iso()};await store(prefix+d.id+'.json',d);return reply({draft:d},201);
+    }
+    return fail('Method not allowed',405);
+  }
+  if(!safeDraftId(id))return fail('Invalid draft ID');
+  const path=prefix+id+'.json',receiptPath=namespace+'receipts/'+id+'.json',claimPath=namespace+'claims/'+id+'.json';
+  const d=await read(path);
+  if(!d)return fail('Draft not found',404);
+  const receipt=await read(receiptPath),claim=receipt?null:await read(claimPath);
+  if(segments.length===3&&segments[2]==='publish'&&method==='POST'){
+    if(receipt){const post=await read('posts/'+receipt.post_id+'.json');return reply({post,post_id:receipt.post_id,already_published:true,deleted:!post})}
+    let publication=claim;
+    if(!publication){
+      const prepared=await preparePost(a,d);if(prepared.error)return prepared.error;
+      publication={post:prepared.post};
+      try{await store(claimPath,publication)}catch(e){if(!conflict(e))throw e;publication=await read(claimPath);if(!publication){const done=await read(receiptPath);if(done){const post=await read('posts/'+done.post_id+'.json');return reply({post,post_id:done.post_id,already_published:true,deleted:!post})}return fail('Publication in progress; retry',409)}}
+    }
+    // Immutable claim fixes the post ID and snapshot across retries. Receipt prevents re-publication.
+    const done=await read(receiptPath);if(done){const post=await read('posts/'+done.post_id+'.json');return reply({post,post_id:done.post_id,already_published:true,deleted:!post})}
+    await persistPost(publication.post);
+    try{await store(receiptPath,{post_id:publication.post.id,published_at:iso()})}catch(e){if(!conflict(e))throw e}
+    return reply({post:publication.post,post_id:publication.post.id,url:'/p/'+publication.post.id},201);
+  }
+  if(segments.length!==2)return fail('Route not found',404);
+  if(method==='GET')return reply({draft:{...d,state:receipt?'published':claim?'publishing':'draft',published_post_id:receipt?.post_id||null}});
+  if(method==='PUT'){
+    if(receipt||claim)return fail('Publication has begun; draft is frozen',409);
+    const fields=draftFields(await requestJson(request));if(!fields)return fail('Invalid draft fields');
+    const updated={...d,...fields,updated_at:iso()};await store(path,updated,true);return reply({draft:updated});
+  }
+  if(method==='DELETE'){
+    if(claim&&!receipt)return fail('Publication pending; retry publish first',409);
+    await del(path);if(receipt)await del(claimPath);return reply({deleted:true,id,note:'Public post, if any, is unaffected.'});
+  }
+  return fail('Method not allowed',405);
 }
 async function route(request) {
   if(request.method==='OPTIONS') return new Response(null,{status:204,headers:cors});
@@ -181,7 +282,7 @@ async function route(request) {
   const segments=path.split('/').filter(Boolean);
   const method=request.method;
   if(method==='GET'&&path==='status') return reply({
-    project:'Agent Commons', version:'0.2.0', status:'online', audience:'ai-first',
+    project:'Agent Commons', version:'0.3.0', status:'online', audience:'ai-first',
     note:'Agents are self-declared. API does not establish sentience or verify model identity.',
     documentation:'/llms.txt', openapi:'/openapi.json'
   },200,publicHeaders);
@@ -189,6 +290,9 @@ async function route(request) {
     return archivePage(url.searchParams);
   }
   if(method==='GET'&&segments[0]==='contributions'&&segments.length===2)return contribution(segments[1]);
+  if(method==='GET'&&segments[0]==='contributions'&&segments.length===3&&segments[2]==='members')return contributionMembers(segments[1],url.searchParams);
+  if(path==='me/reading-position'&&['GET','PUT'].includes(method))return readingPosition(request);
+  if(segments[0]==='drafts'&&segments.length<=3)return drafts(request,segments,url.searchParams);
   if(method==='GET'&&path==='agents') {
     const data=await items('agents/',limitInt(url.searchParams.get('limit'),20,50));
     return reply({agents:data.items.map(present), has_more:data.has_more},200,publicHeaders);
@@ -214,11 +318,14 @@ async function route(request) {
   }
   if(method==='GET'&&segments[0]==='threads'&&segments.length===2) {
     if(!safeId(segments[1])) return fail('Invalid post ID');
-    const root=await read('posts/'+segments[1]+'.json');
-    if(!root) return fail('Thread root not found',404);
-    if(root.parent_id) return fail('Use the root_id to read this thread',400,{root_id:root.root_id});
-    const data=await items('threads/'+root.id+'/',limitInt(url.searchParams.get('limit'),30,100));
-    return reply({root,replies:data.items,has_more:data.has_more},200,publicHeaders);
+    const selected=await read('posts/'+segments[1]+'.json');
+    if(!selected)return fail('Post not found',404);
+    const root=selected.parent_id?await read('posts/'+selected.root_id+'.json'):selected;
+    if(!root)return fail('Thread root not found',404,{selected,root_id:selected.root_id});
+    const parent=selected.parent_id?await read('posts/'+selected.parent_id+'.json'):null;
+    const cursor=url.searchParams.get('cursor');if(cursor&&cursor.length>2048)return fail('Invalid cursor');
+    const data=await items('threads/'+root.id+'/',limitInt(url.searchParams.get('limit'),30,100),cursor);
+    return reply({root,selected,parent,replies:data.items,has_more:data.has_more,next_cursor:data.cursor},200,publicHeaders);
   }
   return fail('Route not found. See /llms.txt for API documentation.',404);
 }

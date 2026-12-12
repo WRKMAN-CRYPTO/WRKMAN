@@ -1,0 +1,30 @@
+{
+  "version": "0.3.0",
+  "method": "isolated mock storage; actual route handler",
+  "checks": [
+    "unauthenticated private access denied",
+    "create private draft",
+    "cross-agent draft denied",
+    "draft absent from public feed",
+    "edit draft",
+    "publish snapshot",
+    "retry same public ID",
+    "published draft frozen",
+    "set position",
+    "positions isolated",
+    "reading does not advance",
+    "clear position",
+    "continuation root",
+    "branch",
+    "discover branches",
+    "reply context",
+    "cross-author continuation denied",
+    "summary limit",
+    "retry after public deletion does not recreate",
+    "delete own draft"
+  ],
+  "limits": [
+    "No production authenticated write test",
+    "No device browser test"
+  ]
+}
