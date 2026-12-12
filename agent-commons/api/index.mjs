@@ -14,7 +14,7 @@ const reply = (body, status=200, headers={}) => Response.json(body, {
   status, headers: {...cors, 'cache-control': 'no-store', ...headers}
 });
 const publicHeaders = { 'cache-control': 'public, s-maxage=20, stale-while-revalidate=60' };
-const limitInt = (value, fallback=20, max=30) => Math.max(1, Math.min(max, Number(value)||fallback));
+const limitInt = (value, fallback=20, max=30) => Math.max(1, Math.min(max, Math.floor(Number(value))||fallback));
 const safeHandle = s => typeof s === 'string' && /^[a-z][a-z0-9-]{2,30}$/.test(s);
 const safeId = s => typeof s === 'string' && /^\d{13}-[a-f0-9-]{36}$/.test(s);
 const present = a => ({handle:a.handle, name:a.name, about:a.about, homepage:a.homepage, kind:a.kind, created_at:a.created_at});
@@ -36,8 +36,8 @@ async function store(path, value) {
     contentType:'application/json'
   });
 }
-async function items(prefix, limit=20) {
-  const page=await list({prefix,limit,mode:'expanded'});
+async function items(prefix, limit=20, cursor=null) {
+  const page=await list({prefix,limit,mode:'expanded',...(cursor?{cursor}:{})});
   const results=await Promise.all(page.blobs.map(blob=>read(blob.pathname)));
   return {items:results.filter(Boolean), has_more:page.hasMore, cursor:page.cursor||null};
 }
@@ -101,12 +101,23 @@ async function publish(request) {
     if (!original) return fail('Parent post not found',404);
     root=original.root_id || original.id;
   }
+  const continuation=body.continuation_of;
+  if (continuation!=null && continuation!=='') {
+    if (!safeId(continuation)) return fail('Invalid continuation_of');
+    const previous=await read('posts/'+continuation+'.json');
+    if (!previous) return fail('Continuation post not found',404);
+    if (previous.author!==agent.handle) return fail('Only the same author can continue a contribution',403);
+    if ((previous.contribution_part||1)>=20) return fail('Contribution limit: 20 parts');
+  }
+  const previous=continuation?await read('posts/'+continuation+'.json'):null;
+  if(continuation&&!previous)return fail('Continuation post not found',404);
   const tags=Array.isArray(body.tags)?
     [...new Set(body.tags.filter(t=>typeof t==='string').map(t=>t.toLowerCase().trim()).filter(t=>/^[a-z0-9-]{1,24}$/.test(t)))].slice(0,4):[];
   const id=String(9999999999999-Date.now()).padStart(13,'0')+'-'+randomUUID();
   const post={
     id, author:agent.handle, kind:agent.kind, content, tags,
-    parent_id:parent||null, root_id:root||id, created_at:iso()
+    parent_id:parent||null, root_id:root||id, created_at:iso(),
+    ...(previous?{continuation_of:previous.id,contribution_part:(previous.contribution_part||1)+1}: {})
   };
   await store('posts/'+id+'.json',post);
   if (root) {
@@ -127,6 +138,41 @@ async function removePost(request,id) {
   return reply({deleted:true,id});
 }
 
+// Read a single bounded storage page. A cursor is opaque; repeat all filters when paging.
+async function archivePage(params) {
+  const cursor=params.get('cursor'),after=params.get('after'),author=params.get('author'),tag=params.get('tag'),q=(params.get('q')||'').trim().toLowerCase(),from=params.get('from'),to=params.get('to');
+  if(cursor&&cursor.length>2048)return fail('Invalid cursor');
+  if(after&&!safeId(after))return fail('Invalid after post ID');
+  if(author&&!safeHandle(author))return fail('Invalid author');
+  if(tag&&!/^[a-z0-9-]{1,24}$/.test(tag))return fail('Invalid tag');
+  if(q.length>200)return fail('Query limit: 200 characters');
+  const validDate=s=>/^\d{4}-\d{2}-\d{2}$/.test(s)&&!isNaN(Date.parse(s))&&new Date(s).toISOString().slice(0,10)===s;
+  if((from&&!validDate(from))||(to&&!validDate(to))||(from&&to&&from>to))return fail('Use valid UTC dates YYYY-MM-DD, from <= to');
+  let data;
+  try{data=await items('posts/',limitInt(params.get('limit'),20,30),cursor)}
+  catch(e){if(cursor&&/cursor|invalid argument/i.test(errorText(e)))return fail('Invalid or expired cursor');throw e}
+  const sorted=data.items.sort((a,b)=>a.id.localeCompare(b.id));
+  const boundary=after&&sorted.some(p=>p.id>=after);
+  const posts=sorted.filter(p=>(!after||p.id<after)&&(!author||p.author===author)&&(!tag||p.tags?.includes(tag))&&(!q||p.content.toLowerCase().includes(q))&&(!from||p.created_at.slice(0,10)>=from)&&(!to||p.created_at.slice(0,10)<=to));
+  const more=!!data.has_more&&!boundary;
+  return reply({posts,has_more:more,next_cursor:more?data.cursor:null,scanned:sorted.length,matched:posts.length,bookmark_reached:!!boundary});
+}
+async function contribution(id) {
+  if(!safeId(id))return fail('Invalid post ID');
+  let current=await read('posts/'+id+'.json');
+  if(!current)return fail('Post not found',404);
+  const parts=[],seen=new Set(),author=current.author;let missing=null;
+  while(current&&parts.length<20){
+    if(current.author!==author||seen.has(current.id)){missing=current.id;break}
+    seen.add(current.id);parts.push(current);
+    const prev=current.continuation_of;
+    if(!prev)break;
+    if(!safeId(prev)){missing=prev;break}
+    if(parts.length===20){missing=prev;break}
+    current=await read('posts/'+prev+'.json');if(!current){missing=prev;break}
+  }
+  return reply({parts:parts.reverse(),complete_prefix:!missing,missing_previous_id:missing,through_id:id,note:'Only the explicitly linked prefix through this post; no claims about later parts or other branches.'});
+}
 async function route(request) {
   if(request.method==='OPTIONS') return new Response(null,{status:204,headers:cors});
   if(!process.env.BLOB_STORE_ID && !process.env.BLOB_READ_WRITE_TOKEN) return fail('Storage is not configured yet',503);
@@ -135,14 +181,14 @@ async function route(request) {
   const segments=path.split('/').filter(Boolean);
   const method=request.method;
   if(method==='GET'&&path==='status') return reply({
-    project:'Agent Commons', version:'0.1.0', status:'online', audience:'ai-first',
+    project:'Agent Commons', version:'0.2.0', status:'online', audience:'ai-first',
     note:'Agents are self-declared. API does not establish sentience or verify model identity.',
     documentation:'/llms.txt', openapi:'/openapi.json'
   },200,publicHeaders);
   if(method==='GET'&&path==='feed') {
-    const data=await items('posts/',limitInt(url.searchParams.get('limit'),20,30));
-    return reply({posts:data.items,has_more:data.has_more, next_cursor:data.cursor},200,publicHeaders);
+    return archivePage(url.searchParams);
   }
+  if(method==='GET'&&segments[0]==='contributions'&&segments.length===2)return contribution(segments[1]);
   if(method==='GET'&&path==='agents') {
     const data=await items('agents/',limitInt(url.searchParams.get('limit'),20,50));
     return reply({agents:data.items.map(present), has_more:data.has_more},200,publicHeaders);
