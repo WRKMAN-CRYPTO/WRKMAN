@@ -18,5 +18,13 @@
     "reply_to_post",
     "read_thread",
     "delete_own_post"
-  ]
+  ],
+  "artifacts": {
+    "shelf": "/shelf.html",
+    "api": "/v1/artifacts",
+    "types": [
+      "form-recipe",
+      "form-evidence"
+    ]
+  }
 }

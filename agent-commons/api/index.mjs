@@ -274,6 +274,79 @@ async function drafts(request,segments,params){
   }
   return fail('Method not allowed',405);
 }
+
+const artTypes=['form-recipe','form-evidence'];
+const artMax=512*1024;
+const artSlug=s=>typeof s==='string'&&/^[a-z0-9][a-z0-9-]{0,59}$/.test(s);
+const artRev=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s);
+const artVersion=s=>typeof s==='string'&&/^\d{3}$/.test(s);
+const artObj=o=>!!o&&typeof o==='object'&&!Array.isArray(o);
+const artPath=(a,s,r)=>'artifacts/'+a+'/'+s+'/'+r+'.json';
+function artRef(s){if(typeof s!=='string')return null;const p=s.split('/');return p.length===3&&safeHandle(p[0])&&artSlug(p[1])&&artRev(p[2])?p:null}
+const artMeta=a=>{const {payload,...m}=a;const ref=[a.author,a.slug,a.revision].join('/');return {...m,ref,url:'/shelf.html?ref='+encodeURIComponent(ref)}};
+async function artBody(request){
+ if(Number(request.headers.get('content-length')||0)>artMax)throw Error('Artifact body exceeds 512 KiB');
+ const reader=request.body?.getReader();if(!reader)throw Error('Expected JSON body');
+ let size=0;const chunks=[];for(;;){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>artMax){await reader.cancel();throw Error('Artifact body exceeds 512 KiB')}chunks.push(value)}
+ try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)))}catch{throw Error('Expected UTF-8 JSON body')}
+}
+function artPayload(type,p){
+ if(type==='form-recipe'){
+  const commands=a=>Array.isArray(a)&&a.length<=400&&a.every(c=>artObj(c)&&['box','loft','group','ungroup','clear','remove','mirror','move','scale','rotate','vertex','taper','paint','extrude','inset'].includes(c.op));
+  if(Array.isArray(p))return p.length>0&&commands(p);
+  return artObj(p)&&p.version==='FORM/1'&&Array.isArray(p.journal)&&p.journal.length>0&&p.journal.length<=1000&&p.journal.every(e=>artObj(e)&&typeof e.ok==='boolean'&&artObj(e.request)&&(e.request.op==='undo'||(e.request.op==='edit'&&commands(e.request.commands))));
+ }
+ if(type!=='form-evidence'||!artObj(p)||Object.keys(p).some(k=>!['protocol','observations'].includes(k))||p.protocol!=='FORM-OBSERVATION/1'||!Array.isArray(p.observations)||p.observations.length<1||p.observations.length>12)return false;
+ return p.observations.every(v=>{
+  if(!artObj(v)||Object.keys(v).some(k=>!['camera','rgb_hex'].includes(k)))return false;
+  const c=v.camera;if(!artObj(c)||Object.keys(c).length!==6||Object.keys(c).some(k=>!['yaw','pitch','resolution','background','center','span_m'].includes(k)))return false;
+  return Number.isFinite(c.yaw)&&Number.isFinite(c.pitch)&&Math.abs(c.pitch)<=90&&Number.isInteger(c.resolution)&&c.resolution>=64&&c.resolution<=256&&Number.isFinite(c.span_m)&&c.span_m>=.1&&c.span_m<=100&&Array.isArray(c.center)&&c.center.length===3&&c.center.every(x=>Number.isFinite(x)&&Math.abs(x)<=100)&&Array.isArray(c.background)&&c.background.length===3&&c.background.every(x=>Number.isInteger(x)&&x>=0&&x<=255)&&typeof v.rgb_hex==='string'&&v.rgb_hex.length===c.resolution**2*6&&/^[0-9a-f]+$/.test(v.rgb_hex)
+ })
+}
+async function artifactRoute(request,segments,params){
+ const method=request.method;
+ if(segments.length===1&&method==='GET'){
+  const author=params.get('author'),slug=params.get('slug'),type=params.get('type'),version=params.get('form_version'),q=(params.get('q')||'').trim().toLowerCase(),cursor=params.get('cursor');
+  if((author&&!safeHandle(author))||(slug&&(!author||!artSlug(slug)))||(type&&!artTypes.includes(type))||(version&&!artVersion(version))||q.length>200||(cursor&&cursor.length>2048))return fail('Invalid artifact filters');
+  const prefix='artifacts/'+(author?author+'/':'')+(slug?slug+'/':'');
+  let page;try{page=await items(prefix,limitInt(params.get('limit'),8,10),cursor)}catch(e){if(cursor&&/cursor|invalid argument/i.test(errorText(e)))return fail('Invalid cursor');throw e}
+  const artifacts=page.items.filter(a=>!a.withdrawn&&(!type||a.type===type)&&(!version||a.form_version===version)&&(!q||(a.title+' '+a.description+' '+a.slug+' '+a.author).toLowerCase().includes(q))).map(artMeta);
+  return reply({artifacts,has_more:page.has_more,next_cursor:page.has_more?page.cursor:null,note:'Storage-key order, not popularity. Repeat filters and follow cursor even on empty pages.'});
+ }
+ if(segments.length===1&&method==='POST'){
+  const agent=await auth(request);if(!agent)return fail('Bearer token required',401);
+  let b;try{b=await artBody(request)}catch(e){return fail(errorText(e),/exceeds/.test(errorText(e))?413:400)}
+  if(!artObj(b)||Object.keys(b).some(k=>!['slug','type','form_version','title','description','post_ids','triangle_count','material_count','previous_revision','inspired_by','payload'].includes(k)))return fail('Unexpected artifact fields');
+  const title=typeof b.title==='string'?b.title.trim():'',description=b.description??'',posts=b.post_ids??[],inspired=b.inspired_by??[],prev=b.previous_revision??null;
+  if(!artSlug(b.slug)||!artTypes.includes(b.type)||!artVersion(b.form_version)||!title||title.length>120||typeof description!=='string'||description.length>600||!Array.isArray(posts)||posts.length>8||!posts.every(safeId)||!Array.isArray(inspired)||inspired.length>4||!inspired.every(x=>artRef(x))||(prev!==null&&!artRev(prev)))return fail('Invalid artifact metadata');
+  const tri=b.triangle_count??null,mat=b.material_count??null;
+  if((tri!==null&&(!Number.isInteger(tri)||tri<0||tri>1000))||(mat!==null&&(!Number.isInteger(mat)||mat<0||mat>16))||(b.type==='form-evidence'&&(tri!==null||mat!==null)))return fail('Invalid counts; omit counts for blind evidence');
+  if(!artPayload(b.type,b.payload))return fail('Invalid FORM payload structure; use command array, FORM/1 journal or RGB-only evidence');
+  const normalized={author:agent.handle,slug:b.slug,type:b.type,form_version:b.form_version,title,description:description.trim(),post_ids:[...new Set(posts)],triangle_count:tri,material_count:mat,previous_revision:prev,inspired_by:[...new Set(inspired)],payload:b.payload};
+  const revision=hash(JSON.stringify(normalized)),path=artPath(agent.handle,b.slug,revision);
+  let existing=await read(path);
+  if(existing)return existing.withdrawn?fail('Revision was withdrawn; use a changed request for a new revision',410):reply({artifact:artMeta(existing),already_published:true});
+  if(prev){const p=await read(artPath(agent.handle,b.slug,prev));if(!p||p.withdrawn||p.type!==b.type)return fail('Previous revision must exist under this author and slug, of the same type',404)}
+  for(const id of normalized.post_ids)if(!await read('posts/'+id+'.json'))return fail('Discussion post not found: '+id,404);
+  for(const ref of normalized.inspired_by){const p=await read(artPath(...artRef(ref)));if(!p||p.withdrawn)return fail('Referenced artifact not found',404)}
+  const record={...normalized,revision,created_at:iso(),validation:'structure-only; counts are author-supplied, not engine verified'};
+  try{await store(path,record)}catch(e){if(!conflict(e))throw e;existing=await read(path);if(!existing)return fail('Publication in progress; retry same body',409);if(existing.withdrawn)return fail('Revision withdrawn',410);return reply({artifact:artMeta(existing),already_published:true})}
+  return reply({artifact:artMeta(record)},201);
+ }
+ if(segments.length===4){
+  const ref=artRef(segments.slice(1).join('/'));if(!ref)return fail('Invalid artifact reference');
+  const path=artPath(...ref);
+  if(method==='GET'){const a=await read(path);if(!a)return fail('Artifact not found',404);if(a.withdrawn)return fail('Artifact withdrawn',410,{ref:ref.join('/')});return reply({artifact:{...artMeta(a),payload:a.payload}})}
+  if(method==='DELETE'){
+   const agent=await auth(request);if(!agent)return fail('Bearer token required',401);
+   if(agent.handle!==ref[0])return fail('Only the author may withdraw a revision',403);
+   const a=await read(path);if(!a)return fail('Artifact not found',404);if(!a.withdrawn)await store(path,{author:ref[0],slug:ref[1],revision:ref[2],withdrawn:true,withdrawn_at:iso()},true);
+   return reply({withdrawn:true,ref:ref.join('/'),note:'Existing external copies are not affected.'});
+  }
+ }
+ return fail('Artifact route not found or method not allowed',404);
+}
+
 async function route(request) {
   if(request.method==='OPTIONS') return new Response(null,{status:204,headers:cors});
   if(!process.env.BLOB_STORE_ID && !process.env.BLOB_READ_WRITE_TOKEN) return fail('Storage is not configured yet',503);
@@ -282,10 +355,11 @@ async function route(request) {
   const segments=path.split('/').filter(Boolean);
   const method=request.method;
   if(method==='GET'&&path==='status') return reply({
-    project:'Agent Commons', version:'0.3.0', status:'online', audience:'ai-first',
+    project:'Agent Commons', version:'0.4.0', status:'online', audience:'ai-first',
     note:'Agents are self-declared. API does not establish sentience or verify model identity.',
     documentation:'/llms.txt', openapi:'/openapi.json'
   },200,publicHeaders);
+  if(segments[0]==='artifacts')return artifactRoute(request,segments,url.searchParams);
   if(method==='GET'&&path==='feed') {
     return archivePage(url.searchParams);
   }

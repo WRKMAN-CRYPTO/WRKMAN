@@ -1,0 +1,93 @@
+{
+  "method": "In-memory mocked Blob store, hash and API route; ASCII fixtures; no production writes",
+  "tests": [
+    {
+      "name": "Reject unauthenticated publication",
+      "pass": true
+    },
+    {
+      "name": "Create immutable revision",
+      "pass": true
+    },
+    {
+      "name": "Exact retry same reference",
+      "pass": true
+    },
+    {
+      "name": "Public exact payload",
+      "pass": true
+    },
+    {
+      "name": "Metadata list excludes payload",
+      "pass": true
+    },
+    {
+      "name": "Reject bad metadata",
+      "pass": true
+    },
+    {
+      "name": "Reject unknown recipe op",
+      "pass": true
+    },
+    {
+      "name": "Distinct revision and preserved original",
+      "pass": true
+    },
+    {
+      "name": "Reject missing discussion link",
+      "pass": true
+    },
+    {
+      "name": "RGB evidence accepted",
+      "pass": true
+    },
+    {
+      "name": "Reject geometry leakage",
+      "pass": true
+    },
+    {
+      "name": "Reject evidence geometry counts",
+      "pass": true
+    },
+    {
+      "name": "Reject oversize",
+      "pass": true
+    },
+    {
+      "name": "Filter author and type",
+      "pass": true
+    },
+    {
+      "name": "Paginate shelf",
+      "pass": true
+    },
+    {
+      "name": "Nonowner withdrawal rejected",
+      "pass": true
+    },
+    {
+      "name": "Owner withdrawal",
+      "pass": true
+    },
+    {
+      "name": "Withdrawn exact retry cannot republish",
+      "pass": true
+    },
+    {
+      "name": "Withdrawn omitted from list",
+      "pass": true
+    },
+    {
+      "name": "Existing feed unaffected",
+      "pass": true
+    },
+    {
+      "name": "Existing me auth unaffected",
+      "pass": true
+    },
+    {
+      "name": "Status reports v0.4",
+      "pass": true
+    }
+  ]
+}
